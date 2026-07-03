@@ -75,6 +75,17 @@ curl -s -o /dev/null -w "HTTP %{http_code}\n" https://frp-six.com:50766/
 
 > API key 与直连校内 API 时使用的一致，无需修改。
 
+如果想要直接让 AI 进行配置（配置的时候有能用的 API）:
+
+在`~`运行 OpenCode, 
+
+```
+帮我给opencode添加一个模型提供商：ustc-vlab, 提供的模型名称全部和ustc一模一样, 但是 URL 全部都是https://frp-six.com:50766/, 后面加不加v1这类事情全部和ustc一模一样, API-key也照抄.
+```
+
+OpenCode就会帮助配置好。
+
+
 ---
 
 ## 第四步：开始使用
