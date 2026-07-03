@@ -1,0 +1,103 @@
+"""
+proxy/main.py —— OpenAI 格式 API 透明代理
+监听本机 6789 端口，将请求透明转发到 USTC 内网 LLM API。
+
+使用场景：
+  外部电脑 -> [frp/隧道] -> vlab:6789 -> https://api.llm.ustc.edu.cn
+
+特点：
+  - OpenAI 兼容 API 格式（/v1/chat/completions, /v1/models 等）
+  - 不修改 API key（保持原始 Authorization header）
+  - 通过 HTTPS 转发到上游，SNI 自动设为 api.llm.ustc.edu.cn
+"""
+
+import ssl
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+import httpx
+import uvicorn
+from fastapi import FastAPI, Request, Response
+
+UPSTREAM_BASE = "https://api.llm.ustc.edu.cn"
+LISTEN_HOST = "0.0.0.0"
+LISTEN_PORT = 6789
+
+# 自定义 SSL context —— 显式确保 SNI 为 api.llm.ustc.edu.cn
+# httpx 默认从 URL hostname 提取 SNI，但这里显式创建 context 以应对
+# 需要覆盖 SNI 的边缘场景（如通过 IP 连接但携带特定 SNI）。
+SSL_CTX = ssl.create_default_context()
+
+
+def _make_client() -> httpx.AsyncClient:
+    """创建一个指向 USTC API 的异步 HTTPX 客户端。
+
+    通过 verify 参数传入自定义 SSL context，
+    确保 TLS 握手时发送的 SNI 为 api.llm.ustc.edu.cn。
+    """
+    return httpx.AsyncClient(
+        base_url=UPSTREAM_BASE,
+        verify=SSL_CTX,
+        timeout=httpx.Timeout(120.0, connect=10.0),
+    )
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """应用生命周期：启动时创建共享 HTTPX 客户端，关闭时清理。"""
+    async with _make_client() as client:
+        app.state.client = client
+        yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.api_route("/", methods=["HEAD", "GET"])
+async def health():
+    """健康检查：OpenAI 客户端（如 ChatGPT-Next-Web, LobeChat 等）
+    启动时可能 GET 或 HEAD /，直接返回 200。"""
+    return Response(status_code=200)
+
+
+@app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"])
+async def proxy(path: str, request: Request):
+    """通用代理处理器：将所有请求透明转发到 USTC API。
+
+    关键行为：
+    - 保留原始 Authorization header，不转换、不替换
+    - 剥离 hop-by-hop headers（host, transfer-encoding, connection）
+    - 透传 query parameters
+    - 透传请求体（JSON / 流式 SSE 等）
+    """
+    # 1. 构建转发 headers —— 保留原始 auth
+    headers = dict(request.headers)
+    for h in ["host", "transfer-encoding", "connection"]:
+        headers.pop(h, None)
+
+    # 2. 读取请求体
+    body = await request.body()
+
+    # 3. 构建 query string
+    qs = ("?" + request.url.query) if request.url.query else ""
+
+    # 4. 转发到上游
+    upstream_resp = await app.state.client.request(
+        method=request.method,
+        url=f"/{path}{qs}",
+        headers=headers,
+        content=body,
+    )
+
+    # 5. 返回上游响应
+    return Response(
+        content=upstream_resp.content,
+        status_code=upstream_resp.status_code,
+        headers=dict(upstream_resp.headers),
+    )
+
+
+if __name__ == "__main__":
+    print(f"🚀 透明代理启动: http://{LISTEN_HOST}:{LISTEN_PORT} -> {UPSTREAM_BASE}")
+    print(f"📌 SNI: api.llm.ustc.edu.cn (由 SSL context 确保)")
+    uvicorn.run(app, host=LISTEN_HOST, port=LISTEN_PORT)
